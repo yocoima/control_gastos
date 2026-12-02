@@ -21,6 +21,8 @@ import {
   adjustCreditCardDebt,
   applyFixedPaymentToBalances,
   applyKarlaPaymentToBalance,
+  calculateCardBatchSubtotal,
+  calculateCardReconciliation,
   calculateInstallmentStatus,
   calculateMyPart,
   calculatePendingFixedDebt,
@@ -1659,6 +1661,10 @@ export default function App() {
   const hasHistoryFilters = Boolean(historySearch || historyCategoryFilter || historyTypeFilter);
   const totalBancos = balances.itau + balances.scotia;
   const pendingFixedDebt = calculatePendingFixedDebt(activeFixedExpenses);
+  const reconciliationBatch = tcBatches.length > 0 ? tcBatches[tcBatches.length - 1] : null;
+  const cardReconciliation = reconciliationBatch
+    ? calculateCardReconciliation(reconciliationBatch.items, balances.tc_deuda)
+    : null;
   const liquidezReal = calculateRealLiquidity({
     bankBalances: totalBancos,
     receivable: totals.receivable,
@@ -2467,6 +2473,8 @@ export default function App() {
               {tcBatches.slice().reverse().map(batch => {
                 const isExpanded = expandedBatches.includes(batch.id);
                 const isEditing = editingBatchId === batch.id;
+                const batchSubtotal = calculateCardBatchSubtotal(batch.items);
+                const isReconciliationReference = reconciliationBatch?.id === batch.id;
                 return (
                   <div key={batch.id} className="bg-white p-5 rounded-[2rem] border border-slate-200 shadow-sm">
                     <div className="flex justify-between items-start mb-3">
@@ -2485,6 +2493,11 @@ export default function App() {
                           )}
                         </div>
                         <span className="text-[9px] font-bold text-slate-400 uppercase tracking-tight">{batch.date}</span>
+                        {isReconciliationReference && cardReconciliation && (
+                          <span className={`mt-1 w-fit text-[9px] font-black px-2 py-1 rounded-lg uppercase ${cardReconciliation.isReconciled ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'}`}>
+                            {cardReconciliation.isReconciled ? '✓ Conciliado' : `Diferencia ${formatCLP(cardReconciliation.absoluteDifference)}`}
+                          </span>
+                        )}
                       </div>
                       <div className="flex items-center gap-1">
                         {isEditing ? (
@@ -2529,8 +2542,27 @@ export default function App() {
                         </div>
                         <div className="pt-3 mt-3 border-t border-slate-100 flex justify-between items-center">
                           <span className="text-[9px] font-black text-slate-400 uppercase">Subtotal Carga</span>
-                          <span className="text-sm font-black text-blue-600">{formatCLP(batch.items.reduce((sum, i) => i.isExcluded ? sum : sum + i.amount, 0))}</span>
+                          <span className="text-sm font-black text-blue-600">{formatCLP(batchSubtotal)}</span>
                         </div>
+                        {isReconciliationReference && cardReconciliation && (
+                          <div className={`mt-3 rounded-2xl border p-3 ${cardReconciliation.isReconciled ? 'bg-green-50 border-green-100' : 'bg-amber-50 border-amber-100'}`}>
+                            <div className="flex justify-between gap-3 text-[11px] mb-1.5">
+                              <span className="font-bold text-slate-500">Deuda TC registrada</span>
+                              <span className="font-black text-slate-800">{formatCLP(cardReconciliation.cardDebt)}</span>
+                            </div>
+                            <div className="flex justify-between gap-3 text-[11px]">
+                              <span className="font-bold text-slate-500">Diferencia</span>
+                              <span className={`font-black ${cardReconciliation.isReconciled ? 'text-green-700' : 'text-amber-700'}`}>{formatCLP(cardReconciliation.absoluteDifference)}</span>
+                            </div>
+                            <p className={`mt-2 text-[10px] font-bold ${cardReconciliation.isReconciled ? 'text-green-700' : 'text-amber-800'}`}>
+                              {cardReconciliation.isReconciled
+                                ? 'El subtotal bancario coincide con la deuda TC.'
+                                : cardReconciliation.direction === 'debt-higher'
+                                  ? `La deuda TC es ${formatCLP(cardReconciliation.absoluteDifference)} mayor que esta carga.`
+                                  : `Esta carga es ${formatCLP(cardReconciliation.absoluteDifference)} mayor que la deuda TC.`}
+                            </p>
+                          </div>
+                        )}
                       </>
                     )}
                   </div>

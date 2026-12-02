@@ -109,6 +109,24 @@ export const applyFixedPaymentToBalances = (balances, expense, account, { revers
   };
 };
 
+export const calculateCardBatchSubtotal = (items = []) => Math.round(items.reduce((total, item) => (
+  item.isExcluded ? total : total + parseRawNumber(item.amount)
+), 0));
+
+export const calculateCardReconciliation = (items, registeredDebt) => {
+  const batchSubtotal = calculateCardBatchSubtotal(items);
+  const cardDebt = Math.round(parseRawNumber(registeredDebt));
+  const difference = cardDebt - batchSubtotal;
+  return {
+    batchSubtotal,
+    cardDebt,
+    difference,
+    absoluteDifference: Math.abs(difference),
+    isReconciled: difference === 0,
+    direction: difference > 0 ? 'debt-higher' : difference < 0 ? 'batch-higher' : 'equal'
+  };
+};
+
 export const calculateInstallmentStatus = (plan, targetMonthKey) => {
   const [year, month] = targetMonthKey.split('-').map(Number);
   const [startYear, startMonth] = plan.startMonth.split('-').map(Number);

@@ -4,6 +4,8 @@ import {
   applyFixedPaymentToBalances,
   applyKarlaPaymentToBalance,
   calculateDebtContribution,
+  calculateCardBatchSubtotal,
+  calculateCardReconciliation,
   calculateInstallmentStatus,
   calculatePendingFixedDebt,
   calculateRealLiquidity,
@@ -108,6 +110,32 @@ describe('cálculos financieros', () => {
     const expense = { amount: 45_000, paidWithCreditCard: true, paidMonths: ['2026-12'] };
     expect(getOpenFixedCreditCardContribution(expense, '2026-12')).toBe(45_000);
     expect(getOpenFixedCreditCardContribution({ ...expense, creditCardSettledMonths: ['2026-12'] }, '2026-12')).toBe(0);
+  });
+
+  it('concilia el subtotal de la carga bancaria con la deuda TC registrada', () => {
+    const items = [
+      { amount: 100_000 },
+      { amount: 50_000 },
+      { amount: 30_000, isExcluded: true },
+      { amount: -20_000, isExcluded: true }
+    ];
+    expect(calculateCardBatchSubtotal(items)).toBe(150_000);
+    expect(calculateCardReconciliation(items, 150_000)).toMatchObject({
+      difference: 0,
+      absoluteDifference: 0,
+      isReconciled: true,
+      direction: 'equal'
+    });
+    expect(calculateCardReconciliation(items, 165_000)).toMatchObject({
+      difference: 15_000,
+      absoluteDifference: 15_000,
+      direction: 'debt-higher'
+    });
+    expect(calculateCardReconciliation(items, 140_000)).toMatchObject({
+      difference: -10_000,
+      absoluteDifference: 10_000,
+      direction: 'batch-higher'
+    });
   });
 });
 
