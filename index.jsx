@@ -19,8 +19,14 @@ import {
 import { createCsv, parseCsv } from './utils/csv.js';
 import {
   adjustCreditCardDebt,
+  applyFixedPaymentToBalances,
+  applyKarlaPaymentToBalance,
   calculateInstallmentStatus,
   calculateMyPart,
+  calculatePendingFixedDebt,
+  calculateRealLiquidity,
+  calculateTotals,
+  getOpenFixedCreditCardContribution,
   getOpenCreditCardContribution,
   normalizeText,
   parseRawNumber
@@ -94,6 +100,7 @@ export default function App() {
   const [showAllInstallments, setShowAllInstallments] = useState(false);
   const [fixedExpenses, setFixedExpenses] = useState([]);
   const [showFixedModal, setShowFixedModal] = useState(false);
+  const [fixedPaymentExpense, setFixedPaymentExpense] = useState(null);
   const [showProjectionModal, setShowProjectionModal] = useState(false);
   const [projectionItems, setProjectionItems] = useState([]);
   const [projectionType, setProjectionType] = useState('Impuestos');
@@ -343,6 +350,7 @@ export default function App() {
       amount: parseRawNumber(f.get('amount')),
       type: f.get('type'),
       category: f.get('category'),
+      paidWithCreditCard: f.get('paidWithCreditCard') === 'on',
       startMonth: f.get('startMonth'),
       endMonth: f.get('endMonth') || null,
       paidMonths: []
@@ -354,38 +362,103 @@ export default function App() {
     e.target.reset();
   };
 
-  const deleteFixedExpense = (id) => {
+  const deleteFixedExpense = async (id) => {
     if (!confirmDeletion('este gasto fijo y sus apariciones mensuales')) return;
+    const expense = fixedExpenses.find(item => item.id === id);
+    let nextBalances = balances;
+    if (expense && (expense.paidMonths || []).includes(monthKey)) {
+      const account = expense.paidWithCreditCard ? 'tc' : expense.paymentAccountsByMonth?.[monthKey];
+      const cardWasSettled = (expense.creditCardSettledMonths || []).includes(monthKey);
+      if (account && !(account === 'tc' && cardWasSettled)) {
+        nextBalances = applyFixedPaymentToBalances(balances, expense, account, { reverse: true });
+      }
+    }
     const updated = fixedExpenses.filter(e => e.id !== id);
     setFixedExpenses(updated);
-    saveFixedExpenses(updated);
+    if (nextBalances !== balances) setBalances(nextBalances);
+    await saveFixedExpenses(updated);
+    if (nextBalances !== balances) await saveToCloud(movements, nextBalances);
   };
 
-  const toggleFixedPaid = (id) => {
-    const updated = fixedExpenses.map(exp => {
-      if (exp.id !== id) return exp;
-      const paidMonths = exp.paidMonths || [];
-      return { ...exp, paidMonths: paidMonths.includes(monthKey) ? paidMonths.filter(m => m !== monthKey) : [...paidMonths, monthKey] };
-    });
+  const persistFixedPayment = async (expense, account, reverse = false) => {
+    const paidMonths = expense.paidMonths || [];
+    const paymentAccountsByMonth = { ...(expense.paymentAccountsByMonth || {}) };
+    if (reverse) delete paymentAccountsByMonth[monthKey];
+    else if (account !== 'tc') paymentAccountsByMonth[monthKey] = account;
+
+    const updated = fixedExpenses.map(item => item.id === expense.id ? {
+      ...item,
+      paidMonths: reverse
+        ? paidMonths.filter(value => value !== monthKey)
+        : markMonthOnce(paidMonths, monthKey),
+      paymentAccountsByMonth
+    } : item);
+    const nextBalances = applyFixedPaymentToBalances(balances, expense, account, { reverse });
     setFixedExpenses(updated);
-    saveFixedExpenses(updated);
+    setBalances(nextBalances);
+    await saveFixedExpenses(updated);
+    await saveToCloud(movements, nextBalances);
+    setFixedPaymentExpense(null);
+    showAppNotification(reverse ? 'Pago fijo deshecho y saldo restaurado.' : account === 'tc' ? 'Gasto fijo agregado a la deuda de la tarjeta.' : 'Gasto fijo pagado y descontado del banco.');
+  };
+
+  const toggleFixedPaid = async (id) => {
+    const expense = fixedExpenses.find(item => item.id === id);
+    if (!expense) return;
+    const isPaidThisMonth = (expense.paidMonths || []).includes(monthKey);
+    if (!isPaidThisMonth) {
+      if (expense.paidWithCreditCard) await persistFixedPayment(expense, 'tc');
+      else setFixedPaymentExpense(expense);
+      return;
+    }
+
+    const account = expense.paidWithCreditCard ? 'tc' : expense.paymentAccountsByMonth?.[monthKey];
+    if (account === 'tc' && (expense.creditCardSettledMonths || []).includes(monthKey)) {
+      showAppNotification('No se puede deshacer: este gasto ya fue incluido en una tarjeta pagada.');
+      return;
+    }
+    if (!account) {
+      const updated = fixedExpenses.map(item => item.id === id
+        ? { ...item, paidMonths: (item.paidMonths || []).filter(value => value !== monthKey) }
+        : item);
+      setFixedExpenses(updated);
+      await saveFixedExpenses(updated);
+      showAppNotification('Se desmarcó el registro antiguo sin modificar saldos.');
+      return;
+    }
+    await persistFixedPayment(expense, account, true);
   };
 
   const startEditFixed = (exp) => {
     setEditingFixedId(exp.id);
-    setEditingFixedData({ concept: exp.concept, amount: String(exp.amount) });
+    setEditingFixedData({ concept: exp.concept, amount: String(exp.amount), paidWithCreditCard: Boolean(exp.paidWithCreditCard) });
   };
 
-  const saveFixedEdit = (exp) => {
+  const saveFixedEdit = async (exp) => {
     const newAmount = parseInt(String(editingFixedData.amount).replace(/\D/g, ''), 10) || 0;
     const newConcept = editingFixedData.concept.trim() || exp.concept;
+    const isPaidThisMonth = (exp.paidMonths || []).includes(monthKey);
+    const cardWasSettled = (exp.creditCardSettledMonths || []).includes(monthKey);
+    if (isPaidThisMonth && cardWasSettled && newAmount !== parseRawNumber(exp.amount)) {
+      showAppNotification('No se puede cambiar el monto porque la tarjeta de este gasto ya fue pagada.');
+      return;
+    }
     const isShared = exp.type === 'Compartido';
     const newMyPart = isShared ? Math.round(newAmount / 2) : newAmount;
     const updated = fixedExpenses.map(e =>
-      e.id === exp.id ? { ...e, concept: newConcept, amount: newAmount, myPart: newMyPart } : e
+      e.id === exp.id ? { ...e, concept: newConcept, amount: newAmount, myPart: newMyPart, paidWithCreditCard: Boolean(editingFixedData.paidWithCreditCard) } : e
     );
+    let nextBalances = balances;
+    const difference = newAmount - parseRawNumber(exp.amount);
+    if (isPaidThisMonth && difference !== 0) {
+      const account = exp.paidWithCreditCard ? 'tc' : exp.paymentAccountsByMonth?.[monthKey];
+      if (account === 'tc') nextBalances = { ...balances, tc_deuda: Math.max(0, parseRawNumber(balances.tc_deuda) + difference) };
+      else if (account) nextBalances = { ...balances, [account]: parseRawNumber(balances[account]) - difference };
+    }
     setFixedExpenses(updated);
-    saveFixedExpenses(updated);
+    if (nextBalances !== balances) setBalances(nextBalances);
+    await saveFixedExpenses(updated);
+    if (nextBalances !== balances) await saveToCloud(movements, nextBalances);
     setEditingFixedId(null);
     setEditingFixedData({});
   };
@@ -941,15 +1014,23 @@ export default function App() {
         ? { ...movement, creditCardSettled: true }
         : movement
     ));
+    const updatedFixed = fixedExpenses.map(expense => (
+      getOpenFixedCreditCardContribution(expense, monthKey) > 0
+        ? { ...expense, creditCardSettledMonths: markMonthOnce(expense.creditCardSettledMonths || [], monthKey) }
+        : expense
+    ));
     setBalances(newBalances);
     setMovements(updatedMovements);
+    setFixedExpenses(updatedFixed);
     await saveToCloud(updatedMovements, newBalances);
+    await saveFixedExpenses(updatedFixed);
     setShowTCPaymentModal(false);
+    showAppNotification('Tarjeta pagada y saldo bancario actualizado.');
   };
 
   const copyDebtDetails = () => {
     const pending = movements.filter(m => isDebtRelevantType(m.type) && !m.isPaid);
-    const pendingInst = activeInstallments.filter(inst => isDebtRelevantType(inst.type) && !inst.isPaid);
+    const pendingInst = activeInstallments.filter(inst => isDebtRelevantType(inst.type) && !inst.karlaIsPaid);
     const pendingFixed = activeFixedExpenses.filter(exp => isDebtRelevantType(exp.type) && !exp.karlaIsPaid);
     const movText = pending.map(m => {
       const part = m.type === 'Compartido' ? m.amount / 2 : (m.type === 'Yo debo' ? -m.amount : m.amount);
@@ -1334,20 +1415,27 @@ export default function App() {
 
   const registerKarlaPayment = async (bank) => {
     const amount = totals.debt;
-    const newBalances = { ...balances, [bank]: balances[bank] + amount };
+    if (amount === 0) return;
+    const newBalances = applyKarlaPaymentToBalance(balances, bank, amount);
     const updatedMovements = movements.map(m =>
-      isDebtRelevantType(m.type)
+      isDebtRelevantType(m.type) && !m.isPaid
         ? { ...m, isPaid: true }
         : m
     );
+    const activeFixedDebtIds = new Set(activeFixedExpenses
+      .filter(exp => isDebtRelevantType(exp.type) && !exp.karlaIsPaid)
+      .map(exp => exp.id));
     const updatedFixed = fixedExpenses.map(exp =>
-      isDebtRelevantType(exp.type)
+      activeFixedDebtIds.has(exp.id)
         ? { ...exp, karlaPaidMonths: markMonthOnce(exp.karlaPaidMonths || [], monthKey) }
         : exp
     );
+    const activeInstallmentDebtIds = new Set(activeInstallments
+      .filter(plan => isDebtRelevantType(plan.type) && !plan.karlaIsPaid)
+      .map(plan => plan.id));
     const updatedInstallments = installmentPlans.map(plan =>
-      isDebtRelevantType(plan.type)
-        ? { ...plan, paidMonths: markMonthOnce(plan.paidMonths || [], monthKey) }
+      activeInstallmentDebtIds.has(plan.id)
+        ? { ...plan, karlaPaidMonths: markMonthOnce(plan.karlaPaidMonths || [], monthKey) }
         : plan
     );
 
@@ -1359,6 +1447,9 @@ export default function App() {
     await saveFixedExpenses(updatedFixed);
     await saveInstallmentPlans(updatedInstallments);
     setShowPaymentModal(false);
+    showAppNotification(amount > 0
+      ? `Pago de Karla ingresado en ${bank === 'itau' ? 'Itaú' : 'Scotiabank'}.`
+      : `Pago a Karla descontado de ${bank === 'itau' ? 'Itaú' : 'Scotiabank'}.`);
   };
 
   const deletePyramidRentWithdrawal = async (id) => {
@@ -1462,25 +1553,7 @@ export default function App() {
     }
   };
 
-  const totals = allMovements.reduce((acc, m) => {
-    const amount = getAmount(m);
-    const karlaIsPaid = m.karlaIsPaid !== undefined ? m.karlaIsPaid : m.isPaid;
-
-    if (isIncomeType(m.type)) {
-      acc.income += amount;
-    } else {
-      acc.indiv += getMyPart(m);
-      if (isSharedType(m.type)) acc.shared += amount;
-    }
-
-    if (!karlaIsPaid) {
-      if (isSharedType(m.type) || isReceivableType(m.type))
-        acc.debt += (isSharedType(m.type) ? amount / 2 : amount);
-      else if (isOwedByMeType(m.type))
-        acc.debt -= amount;
-    }
-    return acc;
-  }, { income: 0, indiv: 0, shared: 0, debt: 0 });
+  const totals = calculateTotals(allMovements);
 
   const totalsDetail = allMovements.map((m, index) => {
     const amount = getAmount(m);
@@ -1585,7 +1658,14 @@ export default function App() {
   const visibleSortedHistoryItems = [...filteredHistoryItems].sort(compareHistoryItems);
   const hasHistoryFilters = Boolean(historySearch || historyCategoryFilter || historyTypeFilter);
   const totalBancos = balances.itau + balances.scotia;
-  const liquidezReal = totalBancos - balances.tc_deuda;
+  const pendingFixedDebt = calculatePendingFixedDebt(activeFixedExpenses);
+  const liquidezReal = calculateRealLiquidity({
+    bankBalances: totalBancos,
+    receivable: totals.receivable,
+    payable: totals.payable,
+    fixedDebt: pendingFixedDebt,
+    creditCardDebt: balances.tc_deuda
+  });
   const currentPyramidRentRecord = normalizePyramidRentRecord(pyramidRent);
   const pyramidRentEvidence = [
     ...(currentPyramidRentRecord.evidence || []),
@@ -1698,7 +1778,7 @@ export default function App() {
 
       <main className="max-w-[1600px] mx-auto px-3 lg:px-6 mt-6">
         {/* Balances e Indicadores */}
-        <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 mb-8">
+        <div className="grid grid-cols-2 lg:grid-cols-7 gap-3 mb-8">
           {['itau', 'scotia', 'edenred'].map(b => (
             <div key={b} className="bg-white p-4 rounded-[2rem] border border-slate-200 shadow-sm">
               <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">{b}</label>
@@ -1720,13 +1800,21 @@ export default function App() {
               )}
             </div>
           </div>
+          <div className="bg-white p-4 rounded-[2rem] border border-amber-100 shadow-sm flex flex-col justify-center">
+            <label className="text-[10px] font-black text-amber-500 uppercase block mb-1">Deuda fija pendiente</label>
+            <div className="text-lg font-black text-amber-700">{formatCLP(pendingFixedDebt)}</div>
+          </div>
           <div className="bg-slate-100 p-4 rounded-[2rem] border border-slate-200 flex flex-col justify-center">
             <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">Total Bancos</label>
             <div className="text-lg font-bold text-slate-700">{formatCLP(totalBancos)}</div>
           </div>
-          <div className={`p-4 rounded-[2rem] flex flex-col justify-center border-2 transition-all ${liquidezReal < 0 ? 'bg-red-600 border-red-700 text-white' : 'bg-blue-600 border-blue-700 text-white'}`}>
+          <div
+            title={`Bancos ${formatCLP(totalBancos)} + por cobrar ${formatCLP(totals.receivable)} - deuda con Karla ${formatCLP(totals.payable)} - fijos pendientes ${formatCLP(pendingFixedDebt)} - TC ${formatCLP(balances.tc_deuda)}`}
+            className={`p-4 rounded-[2rem] flex flex-col justify-center border-2 transition-all ${liquidezReal < 0 ? 'bg-red-600 border-red-700 text-white' : 'bg-blue-600 border-blue-700 text-white'}`}
+          >
             <label className="text-[10px] font-black opacity-70 uppercase block mb-1">Liquidez Real</label>
             <div className="text-lg font-black">{formatCLP(liquidezReal)}</div>
+            <p className="text-[8px] font-bold opacity-60 mt-1">Bancos + cobros − deudas</p>
           </div>
         </div>
 
@@ -1746,7 +1834,7 @@ export default function App() {
           </div>
           <div className="bg-blue-600 p-5 rounded-[2rem] text-white shadow-xl shadow-blue-100 ring-4 ring-white">
             <p className="text-[10px] font-black uppercase mb-1 text-blue-200 tracking-wider">A Cobrar</p>
-            <p className="text-2xl font-black">{formatCLP(totals.debt)}</p>
+            <p className="text-2xl font-black">{formatCLP(totals.receivable)}</p>
           </div>
         </div>
 
@@ -2337,7 +2425,7 @@ export default function App() {
                           <span className={`font-bold whitespace-nowrap ${m.type === 'Yo debo' ? 'text-red-600' : ''}`}>{formatCLP(m.type==='Compartido' ? m.amount/2 : (m.type === 'Yo debo' ? -m.amount : m.amount))}</span>
                         </div>
                       ))}
-                      {activeInstallments.filter(inst => isDebtRelevantType(inst.type) && !inst.isPaid).map(inst => (
+                      {activeInstallments.filter(inst => isDebtRelevantType(inst.type) && !inst.karlaIsPaid).map(inst => (
                         <div key={'inst_debt_' + inst.id} className="flex justify-between items-center text-sm">
                           <span className="text-slate-500 font-medium truncate pr-4">
                             {inst.concept}
@@ -2592,6 +2680,19 @@ export default function App() {
                         </td>
                         <td className="px-6 py-4">
                           <span className={`text-[9px] font-black px-2 py-1 rounded-lg uppercase ${exp.type === 'Yo debo' ? 'bg-red-100 text-red-700' : exp.type === 'Individual' ? 'bg-purple-100 text-purple-700' : exp.type === 'Ingreso' ? 'bg-green-100 text-green-700' : 'bg-blue-100 text-blue-700'}`}>{exp.type}</span>
+                          {isEditing ? (
+                            <label className={`mt-2 flex items-center gap-2 text-[10px] font-black ${exp.isPaid ? 'text-slate-300' : 'text-red-600'}`}>
+                              <input
+                                type="checkbox"
+                                disabled={exp.isPaid}
+                                checked={Boolean(editingFixedData.paidWithCreditCard)}
+                                onChange={e => setEditingFixedData(data => ({ ...data, paidWithCreditCard: e.target.checked }))}
+                              />
+                              PAGO CON TC
+                            </label>
+                          ) : exp.paidWithCreditCard && (
+                            <span className="ml-2 text-[9px] font-black px-2 py-1 rounded-lg uppercase bg-red-50 text-red-600">TC</span>
+                          )}
                         </td>
                         <td className="px-6 py-4 text-right font-medium">
                           {isEditing ? (
@@ -2843,13 +2944,30 @@ export default function App() {
         </div>
       )}
 
+      {fixedPaymentExpense && (
+        <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-md z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-[3rem] p-8 w-full max-w-md">
+            <h3 className="font-black text-2xl text-center mb-2">¿Desde qué cuenta pagaste?</h3>
+            <p className="text-center text-slate-500 font-medium mb-7">
+              {fixedPaymentExpense.concept} · {formatCLP(fixedPaymentExpense.amount)}
+            </p>
+            <div className="grid gap-3">
+              <button onClick={() => persistFixedPayment(fixedPaymentExpense, 'itau')} className="p-6 bg-slate-50 border-2 rounded-3xl font-black text-lg hover:border-blue-500 transition-all flex justify-between"><span>Banco Itaú</span><span>{formatCLP(balances.itau)}</span></button>
+              <button onClick={() => persistFixedPayment(fixedPaymentExpense, 'scotia')} className="p-6 bg-slate-50 border-2 rounded-3xl font-black text-lg hover:border-red-500 transition-all flex justify-between"><span>Scotiabank</span><span>{formatCLP(balances.scotia)}</span></button>
+              <button onClick={() => setFixedPaymentExpense(null)} className="py-4 text-slate-400 font-black uppercase text-xs text-center mt-2">Cancelar</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showPaymentModal && (
         <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-md z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-[3rem] p-8 w-full max-w-md">
-            <h3 className="font-black text-2xl text-center mb-8">{totals.debt < 0 ? '¿Desde qué banco pagaste a Karla?' : '¿Dónde recibiste el pago?'}</h3>
+            <h3 className="font-black text-2xl text-center mb-2">{totals.debt < 0 ? '¿Desde qué banco pagaste a Karla?' : '¿En qué cuenta recibiste el pago?'}</h3>
+            <p className={`text-center text-xl font-black mb-7 ${totals.debt < 0 ? 'text-red-600' : 'text-green-600'}`}>{formatCLP(Math.abs(totals.debt))}</p>
             <div className="grid gap-3">
-              <button onClick={() => registerKarlaPayment('itau')} className="p-6 bg-slate-50 border-2 rounded-3xl font-black text-lg hover:border-blue-500 transition-all text-center">Banco Itaú</button>
-              <button onClick={() => registerKarlaPayment('scotia')} className="p-6 bg-slate-50 border-2 rounded-3xl font-black text-lg hover:border-red-500 transition-all text-center">Scotiabank</button>
+              <button onClick={() => registerKarlaPayment('itau')} className="p-6 bg-slate-50 border-2 rounded-3xl font-black text-lg hover:border-blue-500 transition-all flex justify-between"><span>Banco Itaú</span><span>{formatCLP(balances.itau)}</span></button>
+              <button onClick={() => registerKarlaPayment('scotia')} className="p-6 bg-slate-50 border-2 rounded-3xl font-black text-lg hover:border-red-500 transition-all flex justify-between"><span>Scotiabank</span><span>{formatCLP(balances.scotia)}</span></button>
               <button onClick={() => setShowPaymentModal(false)} className="py-4 text-slate-400 font-black uppercase text-xs text-center mt-2">Cerrar</button>
             </div>
           </div>
@@ -3091,6 +3209,10 @@ export default function App() {
                   {movCategories.map(c => <option key={c} value={c}>{c}</option>)}
                 </select>
               </div>
+              <label className="flex items-center gap-3 rounded-2xl border border-red-100 bg-red-50 px-4 py-3 text-sm font-bold text-red-700">
+                <input type="checkbox" name="paidWithCreditCard" className="h-4 w-4 rounded border-red-300 text-red-600 focus:ring-red-500" />
+                <span>Este gasto fijo se paga con tarjeta de crédito</span>
+              </label>
               <div className="flex gap-3 pt-2">
                 <button type="button" onClick={() => setShowFixedModal(false)} className="flex-1 py-4 bg-slate-100 text-slate-500 font-black rounded-2xl">CANCELAR</button>
                 <button type="submit" className="flex-1 py-4 bg-green-600 text-white font-black rounded-2xl shadow-xl shadow-green-100">GUARDAR</button>

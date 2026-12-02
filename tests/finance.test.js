@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   adjustCreditCardDebt,
+  applyFixedPaymentToBalances,
+  applyKarlaPaymentToBalance,
   calculateDebtContribution,
   calculateInstallmentStatus,
+  calculatePendingFixedDebt,
+  calculateRealLiquidity,
   calculateTotals,
+  getOpenFixedCreditCardContribution,
   parseRawNumber
 } from '../utils/finance.js';
 
@@ -22,11 +27,36 @@ describe('cálculos financieros', () => {
       { amount: 30_000, type: 'Préstamo' },
       { amount: 10_000, type: 'Yo debo' }
     ]);
-    expect(totals).toEqual({ income: 1_000_000, indiv: 150_000, shared: 80_000, debt: 60_000 });
+    expect(totals).toEqual({
+      income: 1_000_000,
+      indiv: 150_000,
+      shared: 80_000,
+      debt: 60_000,
+      receivable: 70_000,
+      payable: 10_000
+    });
   });
 
   it('excluye de la deuda registros pagados', () => {
     expect(calculateDebtContribution({ amount: 50_000, type: 'Compartido', isPaid: true })).toBe(0);
+  });
+
+  it('separa el pago de una cuota del reembolso de Karla', () => {
+    const plan = {
+      totalAmount: 120_000,
+      installments: 3,
+      startMonth: '2026-12',
+      type: 'Compartido',
+      paidMonths: ['2026-12'],
+      karlaPaidMonths: []
+    };
+    const pending = calculateInstallmentStatus(plan, '2026-12');
+    expect(pending).toMatchObject({ isPaid: true, karlaIsPaid: false });
+    expect(calculateDebtContribution({ ...pending, type: plan.type, amount: pending.monthlyAmount })).toBe(20_000);
+
+    const reimbursed = calculateInstallmentStatus({ ...plan, karlaPaidMonths: ['2026-12'] }, '2026-12');
+    expect(reimbursed).toMatchObject({ isPaid: true, karlaIsPaid: true });
+    expect(calculateDebtContribution({ ...reimbursed, type: plan.type, amount: reimbursed.monthlyAmount })).toBe(0);
   });
 
   it('distribuye el residuo en la última cuota sin alterar el total', () => {
@@ -41,6 +71,43 @@ describe('cálculos financieros', () => {
     expect(adjustCreditCardDebt(50_000, oldMovement, { ...oldMovement, amount: 70_000 })).toBe(70_000);
     expect(adjustCreditCardDebt(50_000, oldMovement, { ...oldMovement, paidWithCreditCard: false })).toBe(0);
     expect(adjustCreditCardDebt(0, { ...oldMovement, creditCardSettled: true }, { ...oldMovement, amount: 80_000, creditCardSettled: true })).toBe(0);
+  });
+
+  it('descuenta un gasto fijo del banco o lo suma a la deuda TC', () => {
+    const balances = { itau: 200_000, scotia: 100_000, tc_deuda: 20_000 };
+    const expense = { amount: 50_000 };
+    expect(applyFixedPaymentToBalances(balances, expense, 'itau')).toMatchObject({ itau: 150_000, tc_deuda: 20_000 });
+    expect(applyFixedPaymentToBalances(balances, expense, 'tc')).toMatchObject({ itau: 200_000, tc_deuda: 70_000 });
+    expect(applyFixedPaymentToBalances({ ...balances, itau: 150_000 }, expense, 'itau', { reverse: true })).toMatchObject({ itau: 200_000 });
+  });
+
+  it('registra el pago de Karla en la cuenta seleccionada respetando el signo', () => {
+    const balances = { itau: 100_000, scotia: 200_000 };
+    expect(applyKarlaPaymentToBalance(balances, 'scotia', 40_000).scotia).toBe(240_000);
+    expect(applyKarlaPaymentToBalance(balances, 'itau', -30_000).itau).toBe(70_000);
+  });
+
+  it('calcula deuda fija pendiente y liquidez sin duplicar pagos', () => {
+    const fixedDebt = calculatePendingFixedDebt([
+      { amount: 80_000, type: 'Individual', isPaid: false },
+      { amount: 60_000, type: 'Compartido', isPaid: false },
+      { amount: 30_000, type: 'Individual', isPaid: true },
+      { amount: 20_000, type: 'Yo debo', isPaid: false }
+    ]);
+    expect(fixedDebt).toBe(140_000);
+    expect(calculateRealLiquidity({
+      bankBalances: 500_000,
+      receivable: 100_000,
+      payable: 20_000,
+      fixedDebt,
+      creditCardDebt: 70_000
+    })).toBe(370_000);
+  });
+
+  it('reconoce solo gastos fijos de TC pagados y aún no liquidados', () => {
+    const expense = { amount: 45_000, paidWithCreditCard: true, paidMonths: ['2026-12'] };
+    expect(getOpenFixedCreditCardContribution(expense, '2026-12')).toBe(45_000);
+    expect(getOpenFixedCreditCardContribution({ ...expense, creditCardSettledMonths: ['2026-12'] }, '2026-12')).toBe(0);
   });
 });
 

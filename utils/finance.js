@@ -56,9 +56,58 @@ export const calculateTotals = (movements) => movements.reduce((totals, movement
     totals.indiv += calculateMyPart(movement);
     if (isFinancialType(movement.type, 'Compartido')) totals.shared += amount;
   }
-  totals.debt += calculateDebtContribution(movement);
+  const debtContribution = calculateDebtContribution(movement);
+  if (debtContribution > 0) totals.receivable += debtContribution;
+  if (debtContribution < 0) totals.payable += Math.abs(debtContribution);
+  totals.debt = totals.receivable - totals.payable;
   return totals;
-}, { income: 0, indiv: 0, shared: 0, debt: 0 });
+}, { income: 0, indiv: 0, shared: 0, debt: 0, receivable: 0, payable: 0 });
+
+export const calculatePendingFixedDebt = (expenses) => expenses.reduce((total, expense) => {
+  if (expense.isPaid) return total;
+  if (isFinancialType(expense.type, 'Ingreso')) return total;
+  if (isFinancialType(expense.type, 'Deuda') || isFinancialType(expense.type, 'Préstamo') || isFinancialType(expense.type, 'Yo debo')) return total;
+  return total + parseRawNumber(expense.amount);
+}, 0);
+
+export const calculateRealLiquidity = ({ bankBalances, receivable, payable, fixedDebt, creditCardDebt }) => (
+  parseRawNumber(bankBalances)
+  + parseRawNumber(receivable)
+  - parseRawNumber(payable)
+  - parseRawNumber(fixedDebt)
+  - parseRawNumber(creditCardDebt)
+);
+
+export const applyKarlaPaymentToBalance = (balances, bank, signedDebt) => {
+  if (!['itau', 'scotia'].includes(bank)) throw new Error('Selecciona la cuenta bancaria del pago.');
+  return {
+    ...balances,
+    [bank]: parseRawNumber(balances[bank]) + parseRawNumber(signedDebt)
+  };
+};
+
+export const getOpenFixedCreditCardContribution = (expense, monthKey) => (
+  expense?.paidWithCreditCard
+  && (expense.paidMonths || []).includes(monthKey)
+  && !(expense.creditCardSettledMonths || []).includes(monthKey)
+    ? parseRawNumber(expense.amount)
+    : 0
+);
+
+export const applyFixedPaymentToBalances = (balances, expense, account, { reverse = false } = {}) => {
+  const amount = parseRawNumber(expense.amount);
+  if (account === 'tc') {
+    return {
+      ...balances,
+      tc_deuda: Math.max(0, parseRawNumber(balances.tc_deuda) + (reverse ? -amount : amount))
+    };
+  }
+  if (!['itau', 'scotia'].includes(account)) throw new Error('Selecciona la cuenta usada para pagar.');
+  return {
+    ...balances,
+    [account]: parseRawNumber(balances[account]) + (reverse ? amount : -amount)
+  };
+};
 
 export const calculateInstallmentStatus = (plan, targetMonthKey) => {
   const [year, month] = targetMonthKey.split('-').map(Number);
@@ -73,6 +122,7 @@ export const calculateInstallmentStatus = (plan, targetMonthKey) => {
     isActive: installmentNumber >= 1 && installmentNumber <= count,
     isFinished: installmentNumber > count,
     isPaid: (plan.paidMonths || []).includes(targetMonthKey),
+    karlaIsPaid: (plan.karlaPaidMonths || []).includes(targetMonthKey),
     monthlyAmount,
     myPart: isFinancialType(plan.type, 'Compartido') ? monthlyAmount / 2 : (isFinancialType(plan.type, 'Ingreso') ? 0 : monthlyAmount)
   };
