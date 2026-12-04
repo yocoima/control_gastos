@@ -1667,8 +1667,7 @@ export default function App() {
     : null;
   const liquidezReal = calculateRealLiquidity({
     bankBalances: totalBancos,
-    receivable: totals.receivable,
-    payable: totals.payable,
+    netReceivable: totals.debt,
     fixedDebt: pendingFixedDebt,
     creditCardDebt: balances.tc_deuda
   });
@@ -1815,12 +1814,12 @@ export default function App() {
             <div className="text-lg font-bold text-slate-700">{formatCLP(totalBancos)}</div>
           </div>
           <div
-            title={`Bancos ${formatCLP(totalBancos)} + por cobrar ${formatCLP(totals.receivable)} - deuda con Karla ${formatCLP(totals.payable)} - fijos pendientes ${formatCLP(pendingFixedDebt)} - TC ${formatCLP(balances.tc_deuda)}`}
+            title={`Bancos ${formatCLP(totalBancos)} + por cobrar neto ${formatCLP(totals.debt)} - fijos pendientes ${formatCLP(pendingFixedDebt)} - TC ${formatCLP(balances.tc_deuda)}`}
             className={`p-4 rounded-[2rem] flex flex-col justify-center border-2 transition-all ${liquidezReal < 0 ? 'bg-red-600 border-red-700 text-white' : 'bg-blue-600 border-blue-700 text-white'}`}
           >
             <label className="text-[10px] font-black opacity-70 uppercase block mb-1">Liquidez Real</label>
             <div className="text-lg font-black">{formatCLP(liquidezReal)}</div>
-            <p className="text-[8px] font-bold opacity-60 mt-1">Bancos + cobros − deudas</p>
+            <p className="text-[8px] font-bold opacity-60 mt-1">Bancos + cobro neto − TC − fijos</p>
           </div>
         </div>
 
@@ -1838,9 +1837,11 @@ export default function App() {
             <p className="text-[10px] text-orange-600 font-black uppercase mb-1">Compartido</p>
             <p className="text-2xl font-black text-orange-700">{formatCLP(totals.shared)}</p>
           </div>
-          <div className="bg-blue-600 p-5 rounded-[2rem] text-white shadow-xl shadow-blue-100 ring-4 ring-white">
-            <p className="text-[10px] font-black uppercase mb-1 text-blue-200 tracking-wider">A Cobrar</p>
-            <p className="text-2xl font-black">{formatCLP(totals.receivable)}</p>
+          <div className={`p-5 rounded-[2rem] text-white shadow-xl ring-4 ring-white ${totals.debt < 0 ? 'bg-amber-600 shadow-amber-100' : 'bg-blue-600 shadow-blue-100'}`}>
+            <p className={`text-[10px] font-black uppercase mb-1 tracking-wider ${totals.debt < 0 ? 'text-amber-100' : 'text-blue-200'}`}>
+              {totals.debt < 0 ? 'A Pagar a Karla' : 'A Cobrar neto'}
+            </p>
+            <p className="text-2xl font-black">{formatCLP(Math.abs(totals.debt))}</p>
           </div>
         </div>
 

@@ -99,11 +99,36 @@ describe('cálculos financieros', () => {
     expect(fixedDebt).toBe(140_000);
     expect(calculateRealLiquidity({
       bankBalances: 500_000,
-      receivable: 100_000,
-      payable: 20_000,
+      netReceivable: 80_000,
       fixedDebt,
       creditCardDebt: 70_000
     })).toBe(370_000);
+  });
+
+  it('actualiza el cobro neto al editar o eliminar un registro Yo debo', () => {
+    const original = [
+      { id: 'compartido', amount: 943_524, type: 'Compartido' },
+      { id: 'descuento', amount: 62_990, type: 'Yo debo' }
+    ];
+    expect(calculateTotals(original)).toMatchObject({
+      receivable: 471_762,
+      payable: 62_990,
+      debt: 408_772
+    });
+    expect(calculateRealLiquidity({
+      bankBalances: 328_661,
+      netReceivable: 408_772,
+      fixedDebt: 68_115,
+      creditCardDebt: 293_788
+    })).toBe(375_530);
+
+    const edited = original.map(item => (
+      item.id === 'descuento' ? { ...item, amount: 70_000 } : item
+    ));
+    expect(calculateTotals(edited).debt).toBe(401_762);
+
+    const deleted = original.filter(item => item.id !== 'descuento');
+    expect(calculateTotals(deleted).debt).toBe(471_762);
   });
 
   it('reconoce solo gastos fijos de TC pagados y aún no liquidados', () => {

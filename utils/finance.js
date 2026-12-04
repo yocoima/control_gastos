@@ -70,10 +70,9 @@ export const calculatePendingFixedDebt = (expenses) => expenses.reduce((total, e
   return total + parseRawNumber(expense.amount);
 }, 0);
 
-export const calculateRealLiquidity = ({ bankBalances, receivable, payable, fixedDebt, creditCardDebt }) => (
+export const calculateRealLiquidity = ({ bankBalances, netReceivable, fixedDebt, creditCardDebt }) => (
   parseRawNumber(bankBalances)
-  + parseRawNumber(receivable)
-  - parseRawNumber(payable)
+  + parseRawNumber(netReceivable)
   - parseRawNumber(fixedDebt)
   - parseRawNumber(creditCardDebt)
 );
