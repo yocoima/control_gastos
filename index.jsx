@@ -23,6 +23,7 @@ import {
   applyKarlaPaymentToBalance,
   calculateCardBatchSubtotal,
   calculateCardReconciliation,
+  calculateDebtContribution,
   calculateInstallmentStatus,
   calculateMyPart,
   calculatePendingFixedDebt,
@@ -84,6 +85,7 @@ export default function App() {
   const [movements, setMovements] = useState([]);
   const [balances, setBalances] = useState({ itau: 0, scotia: 0, edenred: 0, tc_deuda: 0 });
   const [tcBatches, setTcBatches] = useState([]);
+  const [karlaPaymentHistory, setKarlaPaymentHistory] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isScanning, setIsScanning] = useState(false);
   const [editingId, setEditingId] = useState(null);
@@ -714,6 +716,7 @@ export default function App() {
     setMovements([]);
     setBalances({ itau: 0, scotia: 0, edenred: 0, tc_deuda: 0 });
     setTcBatches([]);
+    setKarlaPaymentHistory([]);
     setLegacyEvidence([]);
     setEvidenceDocuments([]);
     setProjectionItems([]);
@@ -729,6 +732,7 @@ export default function App() {
         setMovements(data.movements || []);
         setBalances(data.balances || { itau: 0, scotia: 0, edenred: 0, tc_deuda: 0 });
         setTcBatches(data.tcBatches || []);
+        setKarlaPaymentHistory(data.karlaPaymentHistory || []);
         setLegacyEvidence(data.evidence || []);
         setPyramidRent(normalizePyramidRentRecord(data.pyramidRent || {}, monthKey));
 
@@ -739,6 +743,7 @@ export default function App() {
         setMovements([]);
         setBalances({ itau: 0, scotia: 0, edenred: 0, tc_deuda: 0 });
         setTcBatches([]);
+        setKarlaPaymentHistory([]);
         setLegacyEvidence([]);
         setPyramidRent(createDefaultPyramidRent());
         loadedMonthKeyRef.current = monthKey;
@@ -789,7 +794,8 @@ export default function App() {
     newBatches = tcBatches,
     newEvidence = legacyEvidence,
     newProjection = { items: projectionItems, result: projectionResult },
-    newPyramidRent = pyramidRent
+    newPyramidRent = pyramidRent,
+    newKarlaPaymentHistory = karlaPaymentHistory
   ) => {
     if (!user || loading || monthKey !== loadedMonthKeyRef.current) return; // No permitir guardar si el mes en memoria no coincide con el mes de destino
     const saveOperation = async () => {
@@ -797,6 +803,7 @@ export default function App() {
         movements: newMovs,
         balances: newBals,
         tcBatches: newBatches,
+        karlaPaymentHistory: newKarlaPaymentHistory,
         evidence: newEvidence.filter(item => item.source !== 'firestore'),
         pyramidRent: {
           ...normalizePyramidRentRecord(newPyramidRent),
@@ -1418,6 +1425,28 @@ export default function App() {
   const registerKarlaPayment = async (bank) => {
     const amount = totals.debt;
     if (amount === 0) return;
+    const registeredAt = new Date().toISOString();
+    const historyItems = allMovements.reduce((items, item) => {
+      const signedAmount = calculateDebtContribution(item);
+      if (signedAmount === 0) return items;
+      items.push({
+        id: item.id || createGeneratedId(),
+        source: item.source || 'Movimiento',
+        concept: item.concept || 'Sin detalle',
+        type: item.type || 'Sin tipo',
+        amount: signedAmount
+      });
+      return items;
+    }, []);
+    const paymentRecord = {
+      id: createGeneratedId(),
+      registeredAt,
+      bank,
+      direction: amount > 0 ? 'received' : 'sent',
+      amount,
+      items: historyItems
+    };
+    const updatedKarlaPaymentHistory = [...karlaPaymentHistory, paymentRecord];
     const newBalances = applyKarlaPaymentToBalance(balances, bank, amount);
     const updatedMovements = movements.map(m =>
       isDebtRelevantType(m.type) && !m.isPaid
@@ -1445,7 +1474,16 @@ export default function App() {
     setMovements(updatedMovements);
     setFixedExpenses(updatedFixed);
     setInstallmentPlans(updatedInstallments);
-    await saveToCloud(updatedMovements, newBalances);
+    setKarlaPaymentHistory(updatedKarlaPaymentHistory);
+    await saveToCloud(
+      updatedMovements,
+      newBalances,
+      tcBatches,
+      legacyEvidence,
+      { items: projectionItems, result: projectionResult },
+      pyramidRent,
+      updatedKarlaPaymentHistory
+    );
     await saveFixedExpenses(updatedFixed);
     await saveInstallmentPlans(updatedInstallments);
     setShowPaymentModal(false);
@@ -2464,6 +2502,50 @@ export default function App() {
                 )}
               </div>
              )}  
+
+            {karlaPaymentHistory.length > 0 && (
+              <div className="bg-white p-6 rounded-[2.5rem] border border-slate-200 shadow-sm">
+                <div className="flex items-center justify-between gap-3 mb-4">
+                  <div>
+                    <h3 className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Historial de pagos de Karla</h3>
+                    <p className="text-[9px] font-bold text-slate-400 mt-1">Solo informativo · no afecta saldos ni totales</p>
+                  </div>
+                  <span className="text-[9px] font-black bg-slate-100 text-slate-500 px-2 py-1 rounded-lg">{karlaPaymentHistory.length}</span>
+                </div>
+                <div className="space-y-3">
+                  {karlaPaymentHistory.slice().reverse().map(payment => (
+                    <div key={payment.id} className="rounded-2xl border border-slate-100 bg-slate-50/70 p-4">
+                      <div className="flex items-start justify-between gap-4">
+                        <div>
+                          <p className={`text-xs font-black ${payment.direction === 'sent' ? 'text-amber-700' : 'text-green-700'}`}>
+                            {payment.direction === 'sent' ? 'Pago enviado a Karla' : 'Pago recibido de Karla'}
+                          </p>
+                          <p className="text-[9px] font-bold text-slate-400 mt-1">
+                            {new Date(payment.registeredAt).toLocaleString('es-CL')} · {payment.bank === 'itau' ? 'Itaú' : 'Scotiabank'}
+                          </p>
+                        </div>
+                        <span className="text-sm font-black text-slate-800 whitespace-nowrap">{formatCLP(Math.abs(parseRawNumber(payment.amount)))}</span>
+                      </div>
+                      {(payment.items || []).length > 0 && (
+                        <details className="mt-3 pt-3 border-t border-slate-200">
+                          <summary className="cursor-pointer text-[9px] font-black text-slate-500 uppercase tracking-wide">
+                            Ver {payment.items.length} concepto{payment.items.length === 1 ? '' : 's'} liquidados
+                          </summary>
+                          <div className="space-y-1.5 mt-3">
+                            {payment.items.map((item, index) => (
+                              <div key={`${payment.id}-${item.id || index}`} className="flex justify-between gap-3 text-[10px]">
+                                <span className="font-medium text-slate-500 min-w-0 break-words">{item.concept} <span className="text-slate-300">· {item.source}</span></span>
+                                <span className={`font-black whitespace-nowrap ${parseRawNumber(item.amount) < 0 ? 'text-red-500' : 'text-slate-700'}`}>{formatCLP(item.amount)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </details>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Cargas TC Separadas */}
             <div className="space-y-4">
