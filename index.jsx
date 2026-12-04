@@ -32,7 +32,8 @@ import {
   getOpenFixedCreditCardContribution,
   getOpenCreditCardContribution,
   normalizeText,
-  parseRawNumber
+  parseRawNumber,
+  roundCLP
 } from './utils/finance.js';
 
 const APP_COLLECTION_ID = 'gastos-chile-v2'; // Este es el ID de la colección principal para tus datos
@@ -91,6 +92,7 @@ export default function App() {
   const [editingId, setEditingId] = useState(null);
   const [editingOriginalMovement, setEditingOriginalMovement] = useState(null);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
+  const [isRegisteringKarlaPayment, setIsRegisteringKarlaPayment] = useState(false);
   const [showTCImportModal, setShowTCImportModal] = useState(false);
   const [showTCPaymentModal, setShowTCPaymentModal] = useState(false);
   const [showScannedExpenseModal, setShowScannedExpenseModal] = useState(false);
@@ -201,8 +203,9 @@ export default function App() {
   const formatCLP = (val) => new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP', minimumFractionDigits: 0 }).format(val || 0);
   const formatInputNumber = (val) => {
     if (!val && val !== 0) return "";
-    const clean = val.toString().replace(/\D/g, "");
-    return clean ? new Intl.NumberFormat('es-CL').format(parseInt(clean, 10)) : "";
+    const raw = val.toString().trim();
+    if (!/\d/.test(raw)) return "";
+    return new Intl.NumberFormat('es-CL', { maximumFractionDigits: 0 }).format(roundCLP(raw));
   };
   const isType = (type, expected) => normalizeText(type) === normalizeText(expected);
   const isIncomeType = (type) => isType(type, 'Ingreso');
@@ -1423,8 +1426,10 @@ export default function App() {
   const markMonthOnce = (months = [], target) => months.includes(target) ? months : [...months, target];
 
   const registerKarlaPayment = async (bank) => {
-    const amount = totals.debt;
+    if (isRegisteringKarlaPayment) return;
+    const amount = roundCLP(totals.debt);
     if (amount === 0) return;
+    setIsRegisteringKarlaPayment(true);
     const registeredAt = new Date().toISOString();
     const historyItems = allMovements.reduce((items, item) => {
       const signedAmount = calculateDebtContribution(item);
@@ -1475,21 +1480,25 @@ export default function App() {
     setFixedExpenses(updatedFixed);
     setInstallmentPlans(updatedInstallments);
     setKarlaPaymentHistory(updatedKarlaPaymentHistory);
-    await saveToCloud(
-      updatedMovements,
-      newBalances,
-      tcBatches,
-      legacyEvidence,
-      { items: projectionItems, result: projectionResult },
-      pyramidRent,
-      updatedKarlaPaymentHistory
-    );
-    await saveFixedExpenses(updatedFixed);
-    await saveInstallmentPlans(updatedInstallments);
-    setShowPaymentModal(false);
-    showAppNotification(amount > 0
-      ? `Pago de Karla ingresado en ${bank === 'itau' ? 'Itaú' : 'Scotiabank'}.`
-      : `Pago a Karla descontado de ${bank === 'itau' ? 'Itaú' : 'Scotiabank'}.`);
+    try {
+      await saveToCloud(
+        updatedMovements,
+        newBalances,
+        tcBatches,
+        legacyEvidence,
+        { items: projectionItems, result: projectionResult },
+        pyramidRent,
+        updatedKarlaPaymentHistory
+      );
+      await saveFixedExpenses(updatedFixed);
+      await saveInstallmentPlans(updatedInstallments);
+      setShowPaymentModal(false);
+      showAppNotification(amount > 0
+        ? `Pago de Karla ingresado en ${bank === 'itau' ? 'Itaú' : 'Scotiabank'}.`
+        : `Pago a Karla descontado de ${bank === 'itau' ? 'Itaú' : 'Scotiabank'}.`);
+    } finally {
+      setIsRegisteringKarlaPayment(false);
+    }
   };
 
   const deletePyramidRentWithdrawal = async (id) => {
@@ -3081,9 +3090,24 @@ export default function App() {
             <h3 className="font-black text-2xl text-center mb-2">{totals.debt < 0 ? '¿Desde qué banco pagaste a Karla?' : '¿En qué cuenta recibiste el pago?'}</h3>
             <p className={`text-center text-xl font-black mb-7 ${totals.debt < 0 ? 'text-red-600' : 'text-green-600'}`}>{formatCLP(Math.abs(totals.debt))}</p>
             <div className="grid gap-3">
-              <button onClick={() => registerKarlaPayment('itau')} className="p-6 bg-slate-50 border-2 rounded-3xl font-black text-lg hover:border-blue-500 transition-all flex justify-between"><span>Banco Itaú</span><span>{formatCLP(balances.itau)}</span></button>
-              <button onClick={() => registerKarlaPayment('scotia')} className="p-6 bg-slate-50 border-2 rounded-3xl font-black text-lg hover:border-red-500 transition-all flex justify-between"><span>Scotiabank</span><span>{formatCLP(balances.scotia)}</span></button>
-              <button onClick={() => setShowPaymentModal(false)} className="py-4 text-slate-400 font-black uppercase text-xs text-center mt-2">Cerrar</button>
+              {[
+                { id: 'itau', label: 'Banco Itaú', hover: 'hover:border-blue-500' },
+                { id: 'scotia', label: 'Scotiabank', hover: 'hover:border-red-500' }
+              ].map(account => (
+                <button
+                  key={account.id}
+                  disabled={isRegisteringKarlaPayment}
+                  onClick={() => registerKarlaPayment(account.id)}
+                  className={`p-6 bg-slate-50 border-2 rounded-3xl font-black text-lg ${account.hover} transition-all flex justify-between items-center gap-4 disabled:opacity-50`}
+                >
+                  <span>{account.label}</span>
+                  <span className="text-right">
+                    <span className="block">{formatCLP(balances[account.id])}</span>
+                    <span className="block text-[9px] uppercase text-slate-400 mt-1">Saldo final {formatCLP(roundCLP(parseRawNumber(balances[account.id]) + totals.debt))}</span>
+                  </span>
+                </button>
+              ))}
+              <button disabled={isRegisteringKarlaPayment} onClick={() => setShowPaymentModal(false)} className="py-4 text-slate-400 font-black uppercase text-xs text-center mt-2 disabled:opacity-50">{isRegisteringKarlaPayment ? 'Registrando…' : 'Cerrar'}</button>
             </div>
           </div>
         </div>

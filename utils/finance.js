@@ -23,6 +23,8 @@ export const parseRawNumber = (value) => {
   return Number.isFinite(parsed) ? parsed * sign : 0;
 };
 
+export const roundCLP = (value) => Math.round(parseRawNumber(value));
+
 export const normalizeText = (value) => (value ?? '')
   .toString()
   .normalize('NFD')
@@ -81,7 +83,7 @@ export const applyKarlaPaymentToBalance = (balances, bank, signedDebt) => {
   if (!['itau', 'scotia'].includes(bank)) throw new Error('Selecciona la cuenta bancaria del pago.');
   return {
     ...balances,
-    [bank]: parseRawNumber(balances[bank]) + parseRawNumber(signedDebt)
+    [bank]: roundCLP(parseRawNumber(balances[bank]) + parseRawNumber(signedDebt))
   };
 };
 

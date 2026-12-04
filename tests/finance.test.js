@@ -11,7 +11,8 @@ import {
   calculateRealLiquidity,
   calculateTotals,
   getOpenFixedCreditCardContribution,
-  parseRawNumber
+  parseRawNumber,
+  roundCLP
 } from '../utils/finance.js';
 
 describe('cálculos financieros', () => {
@@ -19,6 +20,7 @@ describe('cálculos financieros', () => {
     expect(parseRawNumber('$ 1.234.567')).toBe(1234567);
     expect(parseRawNumber('-12.500')).toBe(-12500);
     expect(parseRawNumber('1.234,50')).toBe(1234.5);
+    expect(roundCLP('457.284,5')).toBe(457_285);
   });
 
   it('calcula ingresos, gastos compartidos y deuda', () => {
@@ -87,6 +89,7 @@ describe('cálculos financieros', () => {
     const balances = { itau: 100_000, scotia: 200_000 };
     expect(applyKarlaPaymentToBalance(balances, 'scotia', 40_000).scotia).toBe(240_000);
     expect(applyKarlaPaymentToBalance(balances, 'itau', -30_000).itau).toBe(70_000);
+    expect(applyKarlaPaymentToBalance({ ...balances, itau: 56_413 }, 'itau', 400_871.5).itau).toBe(457_285);
   });
 
   it('calcula deuda fija pendiente y liquidez sin duplicar pagos', () => {
