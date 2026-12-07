@@ -18,7 +18,8 @@ import {
 } from './services/evidenceService.js';
 import { createCsv, parseCsv } from './utils/csv.js';
 import {
-  adjustCreditCardDebt,
+  adjustMovementPaymentBalances,
+  applyMovementPaymentToBalances,
   applyFixedPaymentToBalances,
   applyKarlaPaymentToBalance,
   calculateCardBatchSubtotal,
@@ -31,7 +32,10 @@ import {
   calculateTotals,
   getOpenFixedCreditCardContribution,
   getOpenCreditCardContribution,
+  getLocalISODate,
+  getMovementPaymentAccount,
   normalizeText,
+  normalizeMovementDate,
   parseRawNumber,
   roundCLP
 } from './utils/finance.js';
@@ -136,7 +140,8 @@ export default function App() {
     amount: '',
     category: 'Otros',
     type: 'Individual',
-    paidWithCreditCard: false,
+    date: getLocalISODate(),
+    paymentAccount: '',
     imageBase64: ''
   });
   const evidenceInputRef = useRef(null);
@@ -206,6 +211,10 @@ export default function App() {
     const raw = val.toString().trim();
     if (!/\d/.test(raw)) return "";
     return new Intl.NumberFormat('es-CL', { maximumFractionDigits: 0 }).format(roundCLP(raw));
+  };
+  const formatMovementDate = (value) => {
+    const [year, month, day] = normalizeMovementDate(value).split('-');
+    return `${day}-${month}-${year}`;
   };
   const isType = (type, expected) => normalizeText(type) === normalizeText(expected);
   const isIncomeType = (type) => isType(type, 'Ingreso');
@@ -732,7 +741,10 @@ export default function App() {
       if (snap.ref.id !== activeMonthKeyRef.current) return;
       if (snap.exists()) {
         const data = snap.data();
-        setMovements(data.movements || []);
+        setMovements((data.movements || []).map(movement => ({
+          ...movement,
+          date: normalizeMovementDate(movement.date)
+        })));
         setBalances(data.balances || { itau: 0, scotia: 0, edenred: 0, tc_deuda: 0 });
         setTcBatches(data.tcBatches || []);
         setKarlaPaymentHistory(data.karlaPaymentHistory || []);
@@ -851,11 +863,12 @@ export default function App() {
     setNotification({ id: createGeneratedId(), message });
   };
 
-  const addMovementEntries = async (entries, { creditCardAmount = 0, notificationMessage = '' } = {}) => {
+  const addMovementEntries = async (entries, { notificationMessage = '' } = {}) => {
     const updatedMovements = [...movements, ...entries];
-    const updatedBalances = creditCardAmount > 0
-      ? { ...balances, tc_deuda: parseRawNumber(balances.tc_deuda) + creditCardAmount }
-      : balances;
+    const updatedBalances = entries.reduce(
+      (currentBalances, movement) => applyMovementPaymentToBalances(currentBalances, movement),
+      balances
+    );
 
     setMovements(updatedMovements);
     if (updatedBalances !== balances) {
@@ -873,9 +886,12 @@ export default function App() {
     amount,
     type,
     category,
+    date = getLocalISODate(),
+    paymentAccount = '',
     paidWithCreditCard = false
   }) => {
     const normalizedAmount = parseRawNumber(amount);
+    const resolvedPaymentAccount = paymentAccount || (paidWithCreditCard ? 'tc' : '');
     return {
       id: createGeneratedId(),
       concept: concept?.trim() || 'Sin detalle',
@@ -883,9 +899,10 @@ export default function App() {
       type,
       category,
       myPart: isSharedType(type) ? normalizedAmount / 2 : (isIncomeType(type) ? 0 : normalizedAmount),
-      date: new Date().toLocaleDateString('es-CL'),
+      date: normalizeMovementDate(date),
       isPaid: false,
-      paidWithCreditCard,
+      paymentAccount: resolvedPaymentAccount,
+      paidWithCreditCard: resolvedPaymentAccount === 'tc',
       creditCardSettled: false
     };
   };
@@ -901,7 +918,8 @@ export default function App() {
         amount: formatInputNumber(data.amount || 0),
         category: data.category || "Otros",
         type: 'Individual',
-        paidWithCreditCard: false,
+        date: getLocalISODate(),
+        paymentAccount: '',
         imageBase64: `data:image/jpeg;base64,${base64Data}`
       });
       setShowScannedExpenseModal(true);
@@ -915,16 +933,15 @@ export default function App() {
   const handleAdd = async (e) => {
     e.preventDefault();
     const f = new FormData(e.target);
-    const paidWithCreditCard = f.get('paidWithCreditCard') === 'on';
     const movement = createMovementRecord({
       concept: f.get('concept'),
       amount: f.get('amount'),
       type: f.get('type'),
       category: f.get('category'),
-      paidWithCreditCard
+      date: f.get('date'),
+      paymentAccount: f.get('paymentAccount')
     });
     await addMovementEntries([movement], {
-      creditCardAmount: paidWithCreditCard ? movement.amount : 0,
       notificationMessage: 'Movimiento guardado correctamente.'
     });
     e.target.reset();
@@ -932,9 +949,7 @@ export default function App() {
 
   const saveScannedExpenseDraft = async () => {
     const movement = createMovementRecord(scannedExpenseDraft);
-    const creditCardAmount = scannedExpenseDraft.paidWithCreditCard ? movement.amount : 0;
     await addMovementEntries([movement], {
-      creditCardAmount,
       notificationMessage: 'Gasto escaneado y guardado correctamente.'
     });
     setShowScannedExpenseModal(false);
@@ -943,7 +958,8 @@ export default function App() {
       amount: '',
       category: 'Otros',
       type: 'Individual',
-      paidWithCreditCard: false,
+      date: getLocalISODate(),
+      paymentAccount: '',
       imageBase64: ''
     });
     scannedImageInputRefs.current.forEach(input => {
@@ -953,22 +969,14 @@ export default function App() {
 
   const startEditMovement = (movement) => {
     setEditingId(movement.id);
-    setEditingOriginalMovement({
-      id: movement.id,
-      amount: parseRawNumber(movement.amount),
-      paidWithCreditCard: Boolean(movement.paidWithCreditCard),
-      creditCardSettled: movement.creditCardSettled
-    });
+    setEditingOriginalMovement({ ...movement });
   };
 
   const saveMovementEdit = async (movementId) => {
     const updatedMovement = movements.find(m => m.id === movementId);
     if (!updatedMovement) return;
 
-    const nextCardDebt = adjustCreditCardDebt(balances.tc_deuda, editingOriginalMovement, updatedMovement);
-    const nextBalances = nextCardDebt !== parseRawNumber(balances.tc_deuda)
-      ? { ...balances, tc_deuda: nextCardDebt }
-      : balances;
+    const nextBalances = adjustMovementPaymentBalances(balances, editingOriginalMovement, updatedMovement);
 
     if (nextBalances !== balances) {
       setBalances(nextBalances);
@@ -990,9 +998,10 @@ export default function App() {
         newObj.amount = amt;
         newObj.myPart = isSharedType(type) ? amt / 2 : (isIncomeType(type) ? 0 : amt);
       }
-      if (field === 'paidWithCreditCard') {
-        newObj.paidWithCreditCard = Boolean(value);
-        if (value) newObj.creditCardSettled = false;
+      if (field === 'paymentAccount') {
+        newObj.paymentAccount = value;
+        newObj.paidWithCreditCard = value === 'tc';
+        if (value === 'tc') newObj.creditCardSettled = false;
       }
       return newObj;
     }));
@@ -1003,10 +1012,7 @@ export default function App() {
     if (!movement) return;
     if (!confirmDeletion(`el movimiento “${movement.concept}”`)) return;
     const updatedMovements = movements.filter(item => item.id !== id);
-    const cardContribution = getOpenCreditCardContribution(movement);
-    const updatedBalances = cardContribution > 0
-      ? { ...balances, tc_deuda: Math.max(0, parseRawNumber(balances.tc_deuda) - cardContribution) }
-      : balances;
+    const updatedBalances = applyMovementPaymentToBalances(balances, movement, { reverse: true });
 
     setMovements(updatedMovements);
     if (updatedBalances !== balances) setBalances(updatedBalances);
@@ -1218,9 +1224,9 @@ export default function App() {
   };
 
   const exportCSV = () => {
-    const headers = ['ID', 'Concepto', 'Monto', 'Tipo', 'Categoria', 'Mi Parte', 'Fecha', 'Pagado'];
+    const headers = ['ID', 'Concepto', 'Monto', 'Tipo', 'Categoria', 'Mi Parte', 'Fecha', 'Pagado', 'Cuenta Pago'];
     const rows = movements.map(m => [
-      m.id, m.concept, m.amount, m.type, m.category, m.myPart, m.date, m.isPaid ? 'Sí' : 'No'
+      m.id, m.concept, m.amount, m.type, m.category, m.myPart, m.date, m.isPaid ? 'Sí' : 'No', getMovementPaymentAccount(m)
     ]);
     const csvContent = `\uFEFF${createCsv(headers, rows)}`;
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -1248,8 +1254,10 @@ export default function App() {
             type: cols[3] || 'Individual',
             category: cols[4] || 'Otros',
             myPart: parseRawNumber(cols[5] || 0),
-            date: cols[6] || new Date().toLocaleDateString('es-CL'),
-            isPaid: normalizeText(cols[7]) === 'si'
+            date: normalizeMovementDate(cols[6]),
+            isPaid: normalizeText(cols[7]) === 'si',
+            paymentAccount: cols[8] || '',
+            paidWithCreditCard: cols[8] === 'tc'
           };
         });
         const updated = [...movements, ...newMovs];
@@ -2444,10 +2452,21 @@ export default function App() {
                 <select name="category" className="w-full bg-slate-50 border-2 border-transparent rounded-2xl px-4 py-4 text-sm font-medium outline-none">
                   {movCategories.map(c => <option key={c}>{c}</option>)}
                 </select>
-                <label className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm font-medium text-slate-700">
-                  <input type="checkbox" name="paidWithCreditCard" className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500" />
-                  <span>Pagado con tarjeta de credito</span>
-                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="text-[9px] font-black text-slate-400 uppercase">
+                    Fecha
+                    <input type="date" name="date" defaultValue={getLocalISODate()} className="mt-1 w-full bg-slate-50 border-2 border-transparent rounded-2xl px-4 py-3 text-sm font-bold text-slate-700 outline-none focus:bg-white focus:border-blue-500" />
+                  </label>
+                  <label className="text-[9px] font-black text-slate-400 uppercase">
+                    Cuenta de pago
+                    <select name="paymentAccount" defaultValue="" className="mt-1 w-full bg-slate-50 border-2 border-transparent rounded-2xl px-4 py-3 text-sm font-bold text-slate-700 outline-none focus:bg-white focus:border-blue-500">
+                      <option value="">Sin descontar</option>
+                      <option value="itau">Banco Itaú</option>
+                      <option value="scotia">Scotiabank</option>
+                      <option value="tc">Tarjeta de crédito</option>
+                    </select>
+                  </label>
+                </div>
                 <button className="w-full bg-blue-600 text-white font-black py-4 rounded-2xl shadow-xl hover:bg-blue-700 transition-all">GUARDAR</button>
               </form>
             </div>
@@ -2732,11 +2751,12 @@ export default function App() {
                               <select className="w-full border-2 border-blue-200 rounded-xl px-2 py-1 font-bold text-xs" value={p.category} onChange={e => handleUpdate(p.id, 'category', e.target.value)}>
                                 {movCategories.map(c => <option key={c} value={c}>{c}</option>)}
                               </select>
+                              <input type="date" className="w-full border-2 border-blue-200 rounded-xl px-2 py-1 font-bold text-xs" value={normalizeMovementDate(p.date)} onChange={e => handleUpdate(p.id, 'date', e.target.value)} />
                             </div>
                           ) : (
                             <div className="min-w-0">
                               <p className="font-bold text-slate-800 break-words">{p.concept}</p>
-                              <p className="text-[10px] text-slate-400 uppercase font-bold">{p.category}</p>
+                              <p className="text-[10px] text-slate-400 uppercase font-bold">{p.category} · {formatMovementDate(p.date)}</p>
                             </div>
                           )}
                         </td>
@@ -2746,20 +2766,17 @@ export default function App() {
                               <select className="border-2 border-blue-200 rounded-xl px-1 py-1 font-bold text-xs w-full" value={p.type} onChange={e => handleUpdate(p.id, 'type', e.target.value)}>
                                 {movTypes.map(t => <option key={t} value={t}>{t}</option>)}
                               </select>
-                              <label className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2 py-2 text-[11px] font-bold text-slate-600">
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(p.paidWithCreditCard)}
-                                  onChange={e => handleUpdate(p.id, 'paidWithCreditCard', e.target.checked)}
-                                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                                />
-                                <span>TC</span>
-                              </label>
+                              <select className="border-2 border-blue-200 rounded-xl px-1 py-1 font-bold text-xs w-full" value={getMovementPaymentAccount(p)} onChange={e => handleUpdate(p.id, 'paymentAccount', e.target.value)}>
+                                <option value="">Sin descontar</option>
+                                <option value="itau">Banco Itaú</option>
+                                <option value="scotia">Scotiabank</option>
+                                <option value="tc">Tarjeta de crédito</option>
+                              </select>
                             </div>
                           ) : (
                             <div className="flex flex-wrap gap-2">
                               <span className={`text-[9px] font-black px-2 py-1 rounded-lg uppercase ${p.type === 'Ingreso' ? 'bg-green-100 text-green-700' : p.type === 'Préstamo' ? 'bg-amber-100 text-amber-700' : p.type === 'Yo debo' ? 'bg-red-100 text-red-700' : p.type === 'Individual' ? 'bg-purple-100 text-purple-700' : 'bg-blue-100 text-blue-700'}`}>{p.type}</span>
-                              {p.paidWithCreditCard && <span className="text-[9px] font-black px-2 py-1 rounded-lg uppercase bg-red-50 text-red-600">TC</span>}
+                              {getMovementPaymentAccount(p) && <span className={`text-[9px] font-black px-2 py-1 rounded-lg uppercase ${getMovementPaymentAccount(p) === 'tc' ? 'bg-red-50 text-red-600' : 'bg-slate-100 text-slate-600'}`}>{getMovementPaymentAccount(p) === 'tc' ? 'TC' : getMovementPaymentAccount(p) === 'itau' ? 'Itaú' : 'Scotia'}</span>}
                             </div>
                           )}
                         </td>
@@ -3182,15 +3199,21 @@ export default function App() {
                 >
                   {movCategories.map(c => <option key={c} value={c}>{c}</option>)}
                 </select>
-                <label className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm font-medium text-slate-700">
-                  <input
-                    type="checkbox"
-                    checked={scannedExpenseDraft.paidWithCreditCard}
-                    onChange={(e) => setScannedExpenseDraft(prev => ({ ...prev, paidWithCreditCard: e.target.checked }))}
-                    className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                  />
-                  <span>Pagado con tarjeta de credito</span>
-                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="text-[9px] font-black text-slate-400 uppercase">
+                    Fecha
+                    <input type="date" value={scannedExpenseDraft.date} onChange={(e) => setScannedExpenseDraft(prev => ({ ...prev, date: e.target.value }))} className="mt-1 w-full bg-slate-50 border-2 border-transparent rounded-2xl px-4 py-3 text-sm font-bold text-slate-700 outline-none focus:bg-white focus:border-blue-500" />
+                  </label>
+                  <label className="text-[9px] font-black text-slate-400 uppercase">
+                    Cuenta de pago
+                    <select value={scannedExpenseDraft.paymentAccount} onChange={(e) => setScannedExpenseDraft(prev => ({ ...prev, paymentAccount: e.target.value }))} className="mt-1 w-full bg-slate-50 border-2 border-transparent rounded-2xl px-4 py-3 text-sm font-bold text-slate-700 outline-none focus:bg-white focus:border-blue-500">
+                      <option value="">Sin descontar</option>
+                      <option value="itau">Banco Itaú</option>
+                      <option value="scotia">Scotiabank</option>
+                      <option value="tc">Tarjeta de crédito</option>
+                    </select>
+                  </label>
+                </div>
                 <div className="flex gap-3 pt-2">
                   <button type="button" onClick={() => setShowScannedExpenseModal(false)} className="flex-1 py-4 bg-slate-100 text-slate-500 font-black rounded-2xl">CANCELAR</button>
                   <button type="button" onClick={saveScannedExpenseDraft} className="flex-1 py-4 bg-blue-600 text-white font-black rounded-2xl shadow-xl shadow-blue-100">GUARDAR</button>

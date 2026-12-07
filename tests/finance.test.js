@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   adjustCreditCardDebt,
+  adjustMovementPaymentBalances,
+  applyMovementPaymentToBalances,
   applyFixedPaymentToBalances,
   applyKarlaPaymentToBalance,
   calculateDebtContribution,
@@ -11,6 +13,7 @@ import {
   calculateRealLiquidity,
   calculateTotals,
   getOpenFixedCreditCardContribution,
+  normalizeMovementDate,
   parseRawNumber,
   roundCLP
 } from '../utils/finance.js';
@@ -21,6 +24,8 @@ describe('cálculos financieros', () => {
     expect(parseRawNumber('-12.500')).toBe(-12500);
     expect(parseRawNumber('1.234,50')).toBe(1234.5);
     expect(roundCLP('457.284,5')).toBe(457_285);
+    expect(normalizeMovementDate('7/12/2026')).toBe('2026-12-07');
+    expect(normalizeMovementDate('2026-12-07')).toBe('2026-12-07');
   });
 
   it('calcula ingresos, gastos compartidos y deuda', () => {
@@ -75,6 +80,39 @@ describe('cálculos financieros', () => {
     expect(adjustCreditCardDebt(50_000, oldMovement, { ...oldMovement, amount: 70_000 })).toBe(70_000);
     expect(adjustCreditCardDebt(50_000, oldMovement, { ...oldMovement, paidWithCreditCard: false })).toBe(0);
     expect(adjustCreditCardDebt(0, { ...oldMovement, creditCardSettled: true }, { ...oldMovement, amount: 80_000, creditCardSettled: true })).toBe(0);
+  });
+
+  it('descuenta, revierte y cambia la cuenta bancaria de un movimiento', () => {
+    const balances = { itau: 200_000, scotia: 100_000, tc_deuda: 20_000 };
+    const original = { amount: 50_000, type: 'Compartido', paymentAccount: 'itau' };
+    expect(applyMovementPaymentToBalances(balances, original)).toEqual({
+      itau: 150_000,
+      scotia: 100_000,
+      tc_deuda: 20_000
+    });
+    expect(applyMovementPaymentToBalances(
+      applyMovementPaymentToBalances(balances, original),
+      original,
+      { reverse: true }
+    )).toEqual(balances);
+
+    const edited = { ...original, amount: 70_000, paymentAccount: 'scotia' };
+    expect(adjustMovementPaymentBalances(
+      applyMovementPaymentToBalances(balances, original),
+      original,
+      edited
+    )).toEqual({
+      itau: 200_000,
+      scotia: 30_000,
+      tc_deuda: 20_000
+    });
+  });
+
+  it('agrega deuda TC y no descuenta ingresos ni registros Yo debo', () => {
+    const balances = { itau: 200_000, scotia: 100_000, tc_deuda: 20_000 };
+    expect(applyMovementPaymentToBalances(balances, { amount: 40_000, type: 'Individual', paymentAccount: 'tc' }).tc_deuda).toBe(60_000);
+    expect(applyMovementPaymentToBalances(balances, { amount: 40_000, type: 'Ingreso', paymentAccount: 'itau' })).toBe(balances);
+    expect(applyMovementPaymentToBalances(balances, { amount: 40_000, type: 'Yo debo', paymentAccount: 'itau' })).toBe(balances);
   });
 
   it('descuenta un gasto fijo del banco o lo suma a la deuda TC', () => {

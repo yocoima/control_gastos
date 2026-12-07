@@ -25,6 +25,22 @@ export const parseRawNumber = (value) => {
 
 export const roundCLP = (value) => Math.round(parseRawNumber(value));
 
+export const getLocalISODate = (date = new Date()) => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+export const normalizeMovementDate = (value, fallback = getLocalISODate()) => {
+  const raw = (value ?? '').toString().trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const localMatch = raw.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (!localMatch) return fallback;
+  const [, day, month, year] = localMatch;
+  return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+};
+
 export const normalizeText = (value) => (value ?? '')
   .toString()
   .normalize('NFD')
@@ -148,9 +164,42 @@ export const calculateInstallmentStatus = (plan, targetMonthKey) => {
 };
 
 export const getOpenCreditCardContribution = (movement) => (
-  movement?.paidWithCreditCard && movement.creditCardSettled !== true
+  movement?.paidWithCreditCard
+    && movement.creditCardSettled !== true
+    && !isFinancialType(movement.type, 'Ingreso')
+    && !isFinancialType(movement.type, 'Yo debo')
     ? parseRawNumber(movement.amount)
     : 0
+);
+
+export const getMovementPaymentAccount = (movement) => (
+  movement?.paymentAccount || (movement?.paidWithCreditCard ? 'tc' : '')
+);
+
+export const applyMovementPaymentToBalances = (balances, movement, { reverse = false } = {}) => {
+  const account = getMovementPaymentAccount(movement);
+  if (!account || isFinancialType(movement?.type, 'Ingreso') || isFinancialType(movement?.type, 'Yo debo')) return balances;
+  const amount = roundCLP(movement?.amount);
+  if (account === 'tc') {
+    const cardAmount = roundCLP(getOpenCreditCardContribution({ ...movement, paidWithCreditCard: true }));
+    if (cardAmount === 0) return balances;
+    return {
+      ...balances,
+      tc_deuda: Math.max(0, roundCLP(balances.tc_deuda) + (reverse ? -cardAmount : cardAmount))
+    };
+  }
+  if (!['itau', 'scotia'].includes(account)) return balances;
+  return {
+    ...balances,
+    [account]: roundCLP(balances[account]) + (reverse ? amount : -amount)
+  };
+};
+
+export const adjustMovementPaymentBalances = (balances, previousMovement, nextMovement) => (
+  applyMovementPaymentToBalances(
+    applyMovementPaymentToBalances(balances, previousMovement, { reverse: true }),
+    nextMovement
+  )
 );
 
 export const adjustCreditCardDebt = (currentDebt, previousMovement, nextMovement) => Math.max(
